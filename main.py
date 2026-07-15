@@ -374,9 +374,123 @@ class DualProcessTask:
         return "Pose"
 
     def video_save(self):
-        video_generation.create_video_from_images(self.outputs, self.outputs+'/video.mp4') 
+        video_generation.create_video_from_images(self.outputs, self.outputs+'/video.mp4')
     def eval(self):
         evaluate_XYZ_EULER(self.estimated_pose, self.gt_pose)
+
+    # ================= Joint featuremetric BA (1 ref + K queries) =================
+    def joint_worker(self):
+        """
+        1 reference (img_list[0]) rendered once -> clean point cloud (GT).
+        Add +-2m ECEF noise -> shared noisy point cloud.
+        K queries (img_list[1:]) jointly optimize their poses + the shared cloud.
+        Reference descriptors are fixed from the CLEAN cloud (PixelSfM-style).
+        """
+        import numpy as np
+        from pixloc.localization import RenderLocalizer
+        from pixloc.localization.featuremetric_ba import JointFeatureMetricBA
+        from pixloc.localization.base_refiner import build_c2w_batch
+        from pixloc.utils.get_depth import zero_pad
+
+        localizer = RenderLocalizer(self.conf)
+        refiner = localizer.refiner
+
+        # ---- 1) get the single reference render (color + depth) ----
+        item = self.task_q.get()
+        if item is None:
+            logging.info('joint: no render received'); return
+        color, depth, render_euler, render_trans = item
+        # stop renderer
+        self.pose_q.put(None)
+
+        # ---- 2) back-project reference depth -> clean GT point cloud + candidates ----
+        # prior pose == reference pose (queries assumed near reference)
+        P3d_clean, T_render, T_cands, dd = self.back_project(
+            depth, render_euler, render_trans, render_euler, render_trans)
+        P3d_clean = P3d_clean.to(self.device).float()
+
+        # ---- 3) add +-2m ECEF noise (local frame = ECEF*mul, so noise=+-2*mul) ----
+        noise_m = 2.0
+        gen = torch.Generator(device=self.device); gen.manual_seed(0)
+        noise = (torch.rand(P3d_clean.shape, generator=gen, device=self.device) * 2 - 1) \
+            * (noise_m * self.mul)
+        P3d_noisy = P3d_clean + noise
+
+        # ---- 4) reference features (from rendered color), once ----
+        query_w = int(self.query_camera.size[0].item())
+        render_frame = zero_pad(query_w, color)
+        feats_ref, scales_ref = refiner.dense_feature_extraction(render_frame)
+        # split confidence (last channel) like refine_pose_using_features
+        c_ref_lvls = [f[-1:].to(self.device) for f in feats_ref]
+        # channel-normalize the reference map (same as query) so ref/query
+        # descriptors are consistent and the residual is ~0 at the truth
+        F_ref_lvls = [torch.nn.functional.normalize(f[:-1].to(self.device), dim=0)
+                      for f in feats_ref]
+
+        # use finest available scale (largest map)
+        lvl = int(np.argmax([f.shape[-1] for f in F_ref_lvls]))
+        F_ref = F_ref_lvls[lvl].unsqueeze(0)
+        c_ref = c_ref_lvls[lvl].unsqueeze(0)
+        cam_ref = self.render_camera.scale(scales_ref[lvl]).to_tensor().to(self.device)
+        T_render = T_render.to(self.device)
+
+        # noise is +-2m/axis (<= ~3.5m norm); cap point drift at ~4m (local=4*mul)
+        ba = JointFeatureMetricBA(num_iters=20, lam_init=1e-2,
+                                  use_ref_anchor=True, point_prior=0.3,
+                                  max_disp=4.0 * self.mul)
+
+        # ---- 5) per-query features + initial pose (identity candidate ~ ref pose) ----
+        query_paths = self.img_list[1:]
+        query_imgs = self.query_list[1:]
+        F_q_list, c_q_list, cam_q_list, T_init_list = [], [], [], []
+        for img_path, img_tensor in zip(query_paths, query_imgs):
+            img = zero_pad(query_w, img_tensor)
+            feats_q, scales_q = refiner.dense_feature_extraction(img)
+            c_q = feats_q[lvl][-1:].to(self.device)
+            F_q = feats_q[lvl][:-1].to(self.device)
+            F_q = torch.nn.functional.normalize(F_q, dim=0)   # match PiLoT query norm
+            F_q_list.append(F_q.unsqueeze(0))
+            c_q_list.append(c_q.unsqueeze(0))
+            cam_q_list.append(self.query_camera.scale(scales_q[lvl]).to_tensor().to(self.device))
+            # init query pose = reference w2c (prior == reference pose)
+            T_init_list.append(Pose.from_Rt(T_render.R.view(1, 3, 3),
+                                             T_render.t.view(1, 3)).to(self.device))
+
+        # ---- 6) joint BA ----
+        T_opt_list, P3d_opt, info = ba.run(
+            F_q_list, c_q_list, cam_q_list, T_init_list,
+            F_ref, c_ref, cam_ref, T_render, P3d_clean, P3d_noisy)
+        logging.info('joint BA cost: %.4f -> %.4f (valid pts %d)',
+                     info['costs'][0], info['costs'][-1], info.get('valid_points', -1))
+
+        # ---- 7) write per-query poses (WGS84) + refined point cloud ----
+        origin = self.origin
+        for i, img_path in enumerate(query_paths):
+            T_c2w = build_c2w_batch(T_opt_list[i], dd, self.mul, origin)
+            euler_r, trans_r, _, _ = pixloc_to_osg(T_c2w[0].cpu().numpy())
+            qname = os.path.basename(img_path).split('.')[0]
+            out_txt = os.path.join(self.outputs, f'{qname}_pose.txt')
+            with open(out_txt, 'w') as f:
+                f.write(f"{os.path.basename(img_path)} "
+                        f"{trans_r[0]} {trans_r[1]} {trans_r[2]} "
+                        f"{euler_r[1]} {euler_r[0]} {euler_r[2]}\n")
+            print(f'[joint] {qname}: lon={trans_r[0]:.6f} lat={trans_r[1]:.6f} '
+                  f'alt={trans_r[2]:.2f} yaw={euler_r[2]:.2f}')
+
+        np.save(os.path.join(self.outputs, 'points_clean.npy'), P3d_clean.cpu().numpy())
+        np.save(os.path.join(self.outputs, 'points_noisy.npy'), P3d_noisy.cpu().numpy())
+        np.save(os.path.join(self.outputs, 'points_refined.npy'), P3d_opt.cpu().numpy())
+        logging.info('joint worker done -> %s', self.outputs)
+
+    def run_joint(self):
+        ctx = mp.get_context("spawn")
+        p_render = ctx.Process(target=self.rendering_worker, daemon=True)
+        p_joint = ctx.Process(target=self.joint_worker, daemon=True)
+        p_render.start(); p_joint.start()
+        p_joint.join()
+        p_render.join(5)
+        if p_render.is_alive():
+            p_render.terminate(); p_render.join()
     def run(self):
         ctx = mp.get_context("spawn")        # 保持 spawn
         p_render = ctx.Process(target=self.rendering_worker, daemon=True)
@@ -419,6 +533,12 @@ def parse_args():
         help="初始平移（格式如：[x, y, z]）"
     )
 
+    parser.add_argument(
+        "--joint",
+        action="store_true",
+        help="运行 joint featuremetric BA（1 ref + K queries，同时优化 pose 和点云）"
+    )
+
     args = parser.parse_args()
 
 
@@ -437,9 +557,12 @@ if __name__ == "__main__":
     default_confs = config["default_confs"]
     default_paths = config["default_paths"]
     dual_task = DualProcessTask(config,  name=name)
-    
-    dual_task.run()
-    dual_task.eval()
+
+    if args.joint:
+        dual_task.run_joint()
+    else:
+        dual_task.run()
+        dual_task.eval()
     
 
 

@@ -34,6 +34,7 @@ names=(
   "DJI_20250612194150_0014_V"
   "DJI_20250612194903_0021_V"
   "0423"
+  "DJI_20250612182732_0001_V_test"
 
 )
 
@@ -63,11 +64,12 @@ target_names=(
   # "DJI_20250612194622_0018_V"
   # "DJI_20250612174308_0001_V"
   # "DJI_20250612182017_0001_V"
-  "DJI_20250612182732_0001_V"
-  "DJI_20250612183852_0005_V"
-  "DJI_20250612193930_0012_V"
-  "DJI_20250612194150_0014_V"
-  "DJI_20250612194903_0021_V"
+  # "DJI_20250612182732_0001_V"
+  # "DJI_20250612183852_0005_V"
+  # "DJI_20250612193930_0012_V"
+  # "DJI_20250612194150_0014_V"
+  # "DJI_20250612194903_0021_V"
+  "DJI_20250612182732_0001_V_test"
 
 )
 
@@ -119,11 +121,12 @@ for target_name in "${target_names[@]}"; do
     echo "trans : $trans"
 
     echo "--- fpvloc"
-    python /home/amax/Documents/code/zip/PiLoT_v0/PiLoT_origin/main.py \
-      --config "/home/amax/Documents/code/zip/PiLoT_v0/PiLoT_origin/configs/feicuiwan_m4t.yaml" \
+    python /home/amax/Documents/code/pilot_ral/PiLoT_origin/main.py \
+      --config "/home/amax/Documents/code/pilot_ral/PiLoT_origin/configs/feicuiwan_m4t.yaml" \
       --init_euler "$euler" \
       --init_trans "$trans" \
-      --name "$target_name"
+      --name "$target_name" \
+      --joint
 
     echo -e "==== 运行 $target_name 结束 ====\n"
 

@@ -8,8 +8,8 @@ default_paths:
   results: "pixloc_Aachen.txt"
 
 render_config:
-  # model_path: "http://localhost:8078/Scene/Production_6.json"
-  model_path: "http://localhost:8082/tileset.json"  
+  model_path: "http://localhost:8078/Scene/Production_6.json"
+  # model_path: "http://localhost:8082/tileset.json"  
   init_rot: [49.71794737193199, 0, 131.18351655093858]
   init_trans: [113.00487144412334, 28.291504331699095, 72.80589840188622]
   # render_camera: [960, 540, 689.475, 689.45,478.75, 268.35]
