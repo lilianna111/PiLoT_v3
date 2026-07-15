@@ -434,10 +434,7 @@ class DualProcessTask:
         cam_ref = self.render_camera.scale(scales_ref[lvl]).to_tensor().to(self.device)
         T_render = T_render.to(self.device)
 
-        # noise is +-2m/axis (<= ~3.5m norm); cap point drift at ~4m (local=4*mul)
-        ba = JointFeatureMetricBA(num_iters=20, lam_init=1e-2,
-                                  use_ref_anchor=True, point_prior=0.3,
-                                  max_disp=4.0 * self.mul)
+        ba = JointFeatureMetricBA(num_iters=20, lam_init=1e-2)
 
         # ---- 5) per-query features + initial pose (identity candidate ~ ref pose) ----
         query_paths = self.img_list[1:]
